@@ -19,7 +19,6 @@ type CommentRow = {
 interface Props {
   recipeId: string | null;
   onClose: () => void;
-  onCountChange?: (recipeId: string, delta: number, commentId?: string) => void;
   bottomOffset?: number;
 }
 
@@ -31,7 +30,7 @@ const timeAgo = (iso: string) => {
   return `${Math.floor(s / 86400)}d`;
 };
 
-const CommentsSheet = ({ recipeId, onClose, onCountChange, bottomOffset = 0 }: Props) => {
+const CommentsSheet = ({ recipeId, onClose, bottomOffset = 0 }: Props) => {
   const { user, loading: authLoading, getCurrentUser } = useAuth();
   const navigate = useNavigate();
   const [comments, setComments] = useState<CommentRow[]>([]);
@@ -39,18 +38,32 @@ const CommentsSheet = ({ recipeId, onClose, onCountChange, bottomOffset = 0 }: P
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const realtimeDeletedCommentIds = useRef(new Set<string>());
 
   const open = !!recipeId;
 
   useEffect(() => {
-    if (!recipeId) return;
+    if (!recipeId) {
+      setComments([]);
+      return;
+    }
+    let cancelled = false;
+    realtimeDeletedCommentIds.current.clear();
+    setComments([]);
     setLoading(true);
     (async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("comments")
         .select("*")
         .eq("recipe_id", recipeId)
         .order("created_at", { ascending: true });
+      if (error) {
+        if (!cancelled) {
+          toast.error(error.message);
+          setLoading(false);
+        }
+        return;
+      }
       const rows = (data || []) as CommentRow[];
       // hydrate profiles
       const ids = Array.from(new Set(rows.map((r) => r.user_id)));
@@ -62,7 +75,20 @@ const CommentsSheet = ({ recipeId, onClose, onCountChange, bottomOffset = 0 }: P
         const map = new Map((profs || []).map((p: any) => [p.user_id, p]));
         rows.forEach((r) => (r.profile = map.get(r.user_id)));
       }
-      setComments(rows);
+      if (cancelled) return;
+      setComments((previous) => {
+        const merged = new Map(
+          rows
+            .filter((row) => !realtimeDeletedCommentIds.current.has(row.id))
+            .map((row) => [row.id, row]),
+        );
+        previous
+          .filter((row) => !realtimeDeletedCommentIds.current.has(row.id))
+          .forEach((row) => merged.set(row.id, row));
+        return Array.from(merged.values()).sort(
+          (left, right) => +new Date(left.created_at) - +new Date(right.created_at),
+        );
+      });
       setLoading(false);
       setTimeout(() => listRef.current?.scrollTo({ top: 99999 }), 50);
     })();
@@ -74,11 +100,13 @@ const CommentsSheet = ({ recipeId, onClose, onCountChange, bottomOffset = 0 }: P
         { event: "INSERT", schema: "public", table: "comments", filter: `recipe_id=eq.${recipeId}` },
         async (payload) => {
           const row = payload.new as CommentRow;
+          realtimeDeletedCommentIds.current.delete(row.id);
           const { data: prof } = await supabase
             .from("profiles")
             .select("user_id,display_name,username,avatar_url")
             .eq("user_id", row.user_id)
             .maybeSingle();
+          if (cancelled || realtimeDeletedCommentIds.current.has(row.id)) return;
           row.profile = prof as any;
           setComments((prev) => {
             if (prev.find((c) => c.id === row.id)) return prev;
@@ -90,12 +118,15 @@ const CommentsSheet = ({ recipeId, onClose, onCountChange, bottomOffset = 0 }: P
       .on(
         "postgres_changes",
         { event: "DELETE", schema: "public", table: "comments", filter: `recipe_id=eq.${recipeId}` },
-        (payload) => setComments((prev) => {
-          return prev.filter((c) => c.id !== (payload.old as any).id);
-        })
+        (payload) => {
+          const commentId = (payload.old as any).id as string;
+          realtimeDeletedCommentIds.current.add(commentId);
+          setComments((prev) => prev.filter((comment) => comment.id !== commentId));
+        }
       )
       .subscribe();
     return () => {
+      cancelled = true;
       supabase.removeChannel(ch);
     };
   }, [recipeId]);
@@ -116,8 +147,8 @@ const CommentsSheet = ({ recipeId, onClose, onCountChange, bottomOffset = 0 }: P
       const row = data as CommentRow;
       const { data: prof } = await supabase.from("profiles").select("user_id,display_name,username,avatar_url").eq("user_id", currentUser.id).maybeSingle();
       row.profile = prof as any;
+      realtimeDeletedCommentIds.current.delete(row.id);
       setComments((prev) => (prev.find((c) => c.id === row.id) ? prev : [...prev, row]));
-      onCountChange?.(recipeId, 1, row.id);
       setText("");
       setTimeout(() => listRef.current?.scrollTo({ top: 99999, behavior: "smooth" }), 50);
     }
@@ -126,13 +157,13 @@ const CommentsSheet = ({ recipeId, onClose, onCountChange, bottomOffset = 0 }: P
 
   const remove = async (id: string) => {
     const row = comments.find((c) => c.id === id);
+    realtimeDeletedCommentIds.current.add(id);
     setComments((prev) => prev.filter((c) => c.id !== id));
-    if (row?.recipe_id) onCountChange?.(row.recipe_id, -1, row.id);
     const { error } = await supabase.from("comments").delete().eq("id", id);
     if (error) {
       toast.error(error.message);
+      realtimeDeletedCommentIds.current.delete(id);
       if (row) setComments((prev) => [...prev, row].sort((a, b) => +new Date(a.created_at) - +new Date(b.created_at)));
-      if (row?.recipe_id) onCountChange?.(row.recipe_id, 1);
     }
   };
 

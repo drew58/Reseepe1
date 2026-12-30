@@ -6,6 +6,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { persistLike, persistSave } from "@/lib/recipeActions";
 import { convertCurrency, parseCostAmount, getCurrencySymbol } from "@/lib/currency";
+import { mergeLatestRecipeActionCounts, replaceRecipeActionCount, type RecipeActionCounts } from "@/lib/recipeCounters";
 import { toast } from "sonner";
 import CommentsSheet from "@/components/CommentsSheet";
 import ShareSheet from "@/components/ShareSheet";
@@ -24,35 +25,20 @@ const RecipeDetail = () => {
   const [isDeleting, setIsDeleting] = useState(false);
   const [userCurrency, setUserCurrency] = useState("USD");
   const pendingActions = useRef(new Set<string>());
+  const latestRecipeCounts = useRef(new Map<string, RecipeActionCounts>());
+  const likeActionInProgress = useRef(false);
 
   useEffect(() => {
     if (!id) return;
 
     const channel = supabase
       .channel(`recipe-detail-${id}`)
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "comments", filter: `recipe_id=eq.${id}` }, (payload) => {
-        const value = (payload.new as any)?.recipe_id;
-        if (!value) return;
-        setRecipe((r: any) => r ? { ...r, comment_count: Math.max(0, (r.comment_count || 0) + 1) } : r);
-      })
-      .on("postgres_changes", { event: "DELETE", schema: "public", table: "comments", filter: `recipe_id=eq.${id}` }, (payload) => {
-        const value = (payload.old as any)?.recipe_id;
-        if (!value) return;
-        setRecipe((r: any) => r ? { ...r, comment_count: Math.max(0, (r.comment_count || 0) - 1) } : r);
-      })
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "likes" }, (payload) => {
-        const recipeId = (payload.new as any)?.recipe_id;
-        const userId = (payload.new as any)?.user_id;
-        if (recipeId !== id) return;
-        if (pendingActions.current.delete(`INSERT:like:${userId}:${id}`)) return;
-        setRecipe((r: any) => r ? { ...r, like_count: Math.max(0, (r.like_count || 0) + 1) } : r);
-      })
-      .on("postgres_changes", { event: "DELETE", schema: "public", table: "likes" }, (payload) => {
-        const recipeId = (payload.old as any)?.recipe_id;
-        const userId = (payload.old as any)?.user_id;
-        if (recipeId !== id) return;
-        if (pendingActions.current.delete(`DELETE:like:${userId}:${id}`)) return;
-        setRecipe((r: any) => r ? { ...r, like_count: Math.max(0, (r.like_count || 0) - 1) } : r);
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "recipes", filter: `id=eq.${id}` }, (payload) => {
+        const counts = payload.new as RecipeActionCounts;
+        latestRecipeCounts.current.set(counts.id, counts);
+        setRecipe((current: any) =>
+          current?.id === counts.id ? replaceRecipeActionCount(current, counts) : current
+        );
       })
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "saves" }, (payload) => {
         const recipeId = (payload.new as any)?.recipe_id;
@@ -68,7 +54,11 @@ const RecipeDetail = () => {
         if (pendingActions.current.delete(`DELETE:save:${userId}:${id}`)) return;
         setRecipe((r: any) => r ? { ...r, save_count: Math.max(0, (r.save_count || 0) - 1) } : r);
       })
-      .subscribe();
+      .subscribe((status, error) => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.error("Live recipe counts are unavailable:", error || status);
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
@@ -79,7 +69,7 @@ const RecipeDetail = () => {
     if (!id) return;
     (async () => {
       const { data } = await supabase.from("recipes").select("*").eq("id", id).maybeSingle();
-      setRecipe(data);
+      setRecipe(mergeLatestRecipeActionCounts(data ? [data] : [], latestRecipeCounts.current)[0] ?? null);
       setLoading(false);
     })();
   }, [id]);
@@ -112,23 +102,29 @@ const RecipeDetail = () => {
   }, [user, id]);
 
   const toggleLike = async () => {
-    if (!id) return;
-    const currentUser = user ?? await getCurrentUser();
-    if (!currentUser) return navigate("/auth");
-    const next = !liked;
-    pendingActions.current.add(`${next ? "INSERT" : "DELETE"}:like:${currentUser.id}:${id}`);
-    setLiked(next);
-    setRecipe((r: any) =>
-      r ? { ...r, like_count: Math.max(0, (r.like_count || 0) + (next ? 1 : -1)) } : r
-    );
-    const { error } = await persistLike(currentUser.id, id, next);
-    if (error) {
-      pendingActions.current.delete(`${next ? "INSERT" : "DELETE"}:like:${currentUser.id}:${id}`);
-      setLiked(!next);
+    if (!id || likeActionInProgress.current) return;
+    likeActionInProgress.current = true;
+    try {
+      const currentUser = user ?? await getCurrentUser();
+      if (!currentUser) {
+        navigate("/auth");
+        return;
+      }
+      const next = !liked;
+      setLiked(next);
       setRecipe((r: any) =>
-        r ? { ...r, like_count: Math.max(0, (r.like_count || 0) + (next ? -1 : 1)) } : r
+        r ? { ...r, like_count: Math.max(0, (r.like_count || 0) + (next ? 1 : -1)) } : r
       );
-      toast.error(error.message);
+      const { error } = await persistLike(currentUser.id, id, next);
+      if (error) {
+        setLiked(!next);
+        setRecipe((r: any) =>
+          r ? { ...r, like_count: Math.max(0, (r.like_count || 0) + (next ? -1 : 1)) } : r
+        );
+        toast.error(error.message);
+      }
+    } finally {
+      likeActionInProgress.current = false;
     }
   };
 
@@ -360,11 +356,6 @@ const RecipeDetail = () => {
       <CommentsSheet
         recipeId={commentsOpen ? id || null : null}
         onClose={() => setCommentsOpen(false)}
-        onCountChange={(_, delta) =>
-          setRecipe((r: any) =>
-            r ? { ...r, comment_count: Math.max(0, (r.comment_count || 0) + delta) } : r
-          )
-        }
         bottomOffset={64}
       />
       {!commentsOpen && (

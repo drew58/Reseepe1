@@ -12,6 +12,8 @@ import CreatorNav from "@/components/CreatorNav";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { getFeedCache, setFeedCache } from "@/lib/feedCache";
+import { mergeLatestRecipeActionCounts, replaceRecipeActionCounts, type RecipeActionCounts } from "@/lib/recipeCounters";
+import { toast } from "sonner";
 
 type Recipe = {
   id: string;
@@ -24,6 +26,7 @@ type Recipe = {
   like_count: number;
   save_count: number;
   comment_count: number;
+  updated_at: string;
   creator_id: string;
   creator?: { display_name: string | null; username: string | null; avatar_url: string | null };
   verified?: boolean;
@@ -110,14 +113,13 @@ const HomeFeed = () => {
   const [fullscreenVideo, setFullscreenVideo] = useState<string | null>(null);
   const [fullscreenTitle, setFullscreenTitle] = useState("");
   const [commentRecipeId, setCommentRecipeId] = useState<string | null>(null);
-  const locallyHandledCommentIds = useRef(new Set<string>());
+  const latestRecipeCounts = useRef(new Map<string, RecipeActionCounts>());
   const [creators, setCreators] = useState<CreatorPreview[]>([]);
   const [creatorTab, setCreatorTab] = useState<"for-you" | "trending">("for-you");
   const [firstComment, setFirstComment] = useState<Record<string, any>>({});
   const [showCreatorInvite, setShowCreatorInvite] = useState(false);
   const [shareRecipe, setShareRecipe] = useState<{ id: string; title: string } | null>(null);
   const loadingMoreRef = useRef(false);
-  const pendingActions = useRef(new Set<string>());
   const busyActions = useRef(new Set<string>());
 
   useEffect(() => {
@@ -173,7 +175,7 @@ const HomeFeed = () => {
       setFirstComment((previous) => ({ ...previous, ...nextFirstComments }));
     }
 
-    return enriched;
+    return mergeLatestRecipeActionCounts(enriched, latestRecipeCounts.current);
   }, []);
 
   const fetchPage = useCallback(async (offset: number) => {
@@ -254,7 +256,6 @@ const HomeFeed = () => {
     if (busyActions.current.has(actionKey)) return;
     busyActions.current.add(actionKey);
     const next = !isLiked;
-    pendingActions.current.add(`${next ? "INSERT" : "DELETE"}:like:${currentUser.id}:${id}`);
     setLikedRecipes((previous) => {
       const updated = new Set(previous);
       next ? updated.add(id) : updated.delete(id);
@@ -268,7 +269,6 @@ const HomeFeed = () => {
       ? await (supabase as any).from("likes").upsert({ user_id: currentUser.id, recipe_id: id }, { onConflict: "user_id,recipe_id" })
       : await (supabase as any).from("likes").delete().eq("user_id", currentUser.id).eq("recipe_id", id);
     if (error) {
-      pendingActions.current.delete(`${next ? "INSERT" : "DELETE"}:like:${currentUser.id}:${id}`);
       setLikedRecipes((previous) => {
         const updated = new Set(previous);
         next ? updated.delete(id) : updated.add(id);
@@ -277,6 +277,7 @@ const HomeFeed = () => {
       setRecipes((previous) => previous.map((recipe) => recipe.id === id
         ? { ...recipe, like_count: Math.max(0, recipe.like_count + (next ? -1 : 1)) }
         : recipe));
+      toast.error(error.message);
     }
       busyActions.current.delete(actionKey);
   };
@@ -289,7 +290,6 @@ const HomeFeed = () => {
     if (busyActions.current.has(actionKey)) return;
     busyActions.current.add(actionKey);
     const next = !isSaved;
-    pendingActions.current.add(`${next ? "INSERT" : "DELETE"}:save:${currentUser.id}:${id}`);
     setSavedRecipes((previous) => {
       const updated = new Set(previous);
       next ? updated.add(id) : updated.delete(id);
@@ -303,7 +303,6 @@ const HomeFeed = () => {
       ? await (supabase as any).from("saves").upsert({ user_id: currentUser.id, recipe_id: id }, { onConflict: "user_id,recipe_id" })
       : await (supabase as any).from("saves").delete().eq("user_id", currentUser.id).eq("recipe_id", id);
     if (error) {
-      pendingActions.current.delete(`${next ? "INSERT" : "DELETE"}:save:${currentUser.id}:${id}`);
       setSavedRecipes((previous) => {
         const updated = new Set(previous);
         next ? updated.delete(id) : updated.add(id);
@@ -319,35 +318,20 @@ const HomeFeed = () => {
   useEffect(() => {
     const channel = supabase
       .channel("home-count-sync")
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "comments" }, (payload) => {
-        const recipeId = (payload.new as any)?.recipe_id;
-        if (!recipeId) return;
-        const commentId = (payload.new as any)?.id;
-        if (commentId && locallyHandledCommentIds.current.delete(commentId)) return;
-        setRecipes((previous) => previous.map((recipe) => recipe.id === recipeId ? { ...recipe, comment_count: Math.max(0, (recipe.comment_count || 0) + 1) } : recipe));
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "recipes" }, (payload) => {
+        const counts = payload.new as RecipeActionCounts;
+        latestRecipeCounts.current.set(counts.id, counts);
+        setRecipes((previous) => {
+          const updated = replaceRecipeActionCounts(previous, counts);
+          setFeedCache("home", updated);
+          return updated;
+        });
       })
-      .on("postgres_changes", { event: "DELETE", schema: "public", table: "comments" }, (payload) => {
-        const recipeId = (payload.old as any)?.recipe_id;
-        if (!recipeId) return;
-        const commentId = (payload.old as any)?.id;
-        if (commentId && locallyHandledCommentIds.current.delete(commentId)) return;
-        setRecipes((previous) => previous.map((recipe) => recipe.id === recipeId ? { ...recipe, comment_count: Math.max(0, (recipe.comment_count || 0) - 1) } : recipe));
-      })
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "likes" }, (payload) => {
-        const recipeId = (payload.new as any)?.recipe_id;
-        const userId = (payload.new as any)?.user_id;
-        if (!recipeId) return;
-        if (pendingActions.current.delete(`INSERT:like:${userId}:${recipeId}`)) return;
-        setRecipes((previous) => previous.map((recipe) => recipe.id === recipeId ? { ...recipe, like_count: Math.max(0, (recipe.like_count || 0) + 1) } : recipe));
-      })
-      .on("postgres_changes", { event: "DELETE", schema: "public", table: "likes" }, (payload) => {
-        const recipeId = (payload.old as any)?.recipe_id;
-        const userId = (payload.old as any)?.user_id;
-        if (!recipeId) return;
-        if (pendingActions.current.delete(`DELETE:like:${userId}:${recipeId}`)) return;
-        setRecipes((previous) => previous.map((recipe) => recipe.id === recipeId ? { ...recipe, like_count: Math.max(0, (recipe.like_count || 0) - 1) } : recipe));
-      })
-      .subscribe();
+      .subscribe((status, error) => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.error("Live recipe counts are unavailable:", error || status);
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
@@ -631,10 +615,6 @@ const HomeFeed = () => {
       <CommentsSheet
         recipeId={commentRecipeId}
         onClose={() => setCommentRecipeId(null)}
-        onCountChange={(recipeId, delta, commentId) => {
-          if (commentId) locallyHandledCommentIds.current.add(commentId);
-          setRecipes((previous) => previous.map((recipe) => recipe.id === recipeId ? { ...recipe, comment_count: Math.max(0, (recipe.comment_count || 0) + delta) } : recipe));
-        }}
         bottomOffset={64}
       />
 

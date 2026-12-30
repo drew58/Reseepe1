@@ -1,8 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { Heart, MessageSquare, Eye, Settings, CheckCircle, AlertCircle, Plus } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/integrations/supabase/client";
+import { mergeLatestRecipeActionCounts, replaceRecipeActionCounts, type RecipeActionCounts } from "@/lib/recipeCounters";
 
 const CreatorDashboard = () => {
   const navigate = useNavigate();
@@ -17,6 +18,7 @@ const CreatorDashboard = () => {
   });
   const [profileCompletion, setProfileCompletion] = useState(0);
   const [loading, setLoading] = useState(true);
+  const latestRecipeCounts = useRef(new Map<string, RecipeActionCounts>());
 
   useEffect(() => {
     if (!user || !isCreator) return;
@@ -44,17 +46,14 @@ const CreatorDashboard = () => {
         // Fetch creator's recipes
         const { data: recs } = await supabase
           .from("recipes")
-          .select("id, title, like_count, comment_count, created_at")
+          .select("id, title, like_count, comment_count, created_at, updated_at")
           .eq("creator_id", user.id)
           .order("created_at", { ascending: false });
 
-        setRecipes(recs || []);
+        setRecipes(mergeLatestRecipeActionCounts(recs || [], latestRecipeCounts.current));
 
         // Calculate stats
         if (recs) {
-          const likes = recs.reduce((sum, r) => sum + (r.like_count || 0), 0);
-          const comments = recs.reduce((sum, r) => sum + (r.comment_count || 0), 0);
-
           // Fetch followers
           const { data: followers } = await supabase
             .from("follows")
@@ -62,8 +61,8 @@ const CreatorDashboard = () => {
             .eq("creator_id", user.id);
 
           setStats({
-            totalLikes: likes,
-            totalComments: comments,
+            totalLikes: 0,
+            totalComments: 0,
             followers: followers?.length || 0,
             totalViews: 0, // Would need view tracking in DB
           });
@@ -72,6 +71,36 @@ const CreatorDashboard = () => {
 
       setLoading(false);
     })();
+  }, [user, isCreator]);
+
+  useEffect(() => {
+    const totalLikes = recipes.reduce((sum, recipe) => sum + (recipe.like_count || 0), 0);
+    const totalComments = recipes.reduce((sum, recipe) => sum + (recipe.comment_count || 0), 0);
+    setStats((current) => ({ ...current, totalLikes, totalComments }));
+  }, [recipes]);
+
+  useEffect(() => {
+    if (!user || !isCreator) return;
+    const channel = supabase
+      .channel(`creator-recipe-counts-${user.id}`)
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "recipes", filter: `creator_id=eq.${user.id}` },
+        (payload) => {
+          const counts = payload.new as RecipeActionCounts;
+          latestRecipeCounts.current.set(counts.id, counts);
+          setRecipes((previous) => replaceRecipeActionCounts(previous, counts));
+        },
+      )
+      .subscribe((status, error) => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.error("Live creator recipe counts are unavailable:", error || status);
+        }
+      });
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, [user, isCreator]);
 
   if (!isCreator) return null;

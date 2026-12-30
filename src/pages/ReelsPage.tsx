@@ -10,6 +10,7 @@ import CommentsSheet from "@/components/CommentsSheet";
 import ShareSheet from "@/components/ShareSheet";
 import { getFeedCache, setFeedCache } from "@/lib/feedCache";
 import { persistLike, persistSave } from "@/lib/recipeActions";
+import { mergeLatestRecipeActionCounts, replaceRecipeActionCounts, type RecipeActionCounts } from "@/lib/recipeCounters";
 
 type Reel = {
   id: string;
@@ -22,6 +23,7 @@ type Reel = {
   like_count: number;
   comment_count: number;
   save_count: number;
+  updated_at: string;
   creator_id: string;
   creator?: { display_name: string | null; username: string | null; avatar_url: string | null };
   verified?: boolean;
@@ -43,7 +45,7 @@ const ReelsPage = () => {
   const [likedSet, setLikedSet] = useState<Set<string>>(new Set());
   const [savedSet, setSavedSet] = useState<Set<string>>(new Set());
   const [commentFor, setCommentFor] = useState<string | null>(null);
-  const locallyHandledCommentIds = useRef(new Set<string>());
+  const latestRecipeCounts = useRef(new Map<string, RecipeActionCounts>());
   const [shareFor, setShareFor] = useState<Reel | null>(null);
   const [paused, setPaused] = useState<Record<string, boolean>>({});
   const [muted, setMuted] = useState(true);
@@ -51,6 +53,7 @@ const ReelsPage = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
   const loadingMoreRef = useRef(false);
+  const likeActionsInProgress = useRef(new Set<string>());
 
   const hydrate = useCallback(async (rows: any[]) => {
     if (rows.length === 0) return [];
@@ -61,11 +64,12 @@ const ReelsPage = () => {
     ]);
     const profMap = new Map((profs || []).map((p: any) => [p.user_id, p]));
     const fcMap = new Map((fcs as any[] || []).map((f: any) => [f.username, f]));
-    return rows.map((r) => {
+    const reels = rows.map((r) => {
       const p = profMap.get(r.creator_id);
       const fc = p?.username ? fcMap.get(p.username) : null;
       return { ...r, creator: p, verified: !!fc?.verified, country: fc?.country || null } as Reel;
     });
+    return mergeLatestRecipeActionCounts(reels, latestRecipeCounts.current);
   }, []);
 
   const loadMore = useCallback(async () => {
@@ -173,22 +177,28 @@ const ReelsPage = () => {
     if (authLoading) return;
     const currentUser = await getCurrentUser();
     if (!currentUser) return navigate("/auth");
+    if (likeActionsInProgress.current.has(r.id)) return;
+    likeActionsInProgress.current.add(r.id);
     const liked = likedSet.has(r.id);
-    setLikedSet((p) => {
-      const n = new Set(p);
-      liked ? n.delete(r.id) : n.add(r.id);
-      return n;
-    });
-    setReels((prev) => prev.map((x) => (x.id === r.id ? { ...x, like_count: x.like_count + (liked ? -1 : 1) } : x)));
-    const { error } = await persistLike(currentUser.id, r.id, !liked);
-    if (error) {
+    try {
       setLikedSet((p) => {
         const n = new Set(p);
-        liked ? n.add(r.id) : n.delete(r.id);
+        liked ? n.delete(r.id) : n.add(r.id);
         return n;
       });
-      setReels((prev) => prev.map((x) => (x.id === r.id ? { ...x, like_count: Math.max(0, x.like_count + (liked ? 1 : -1)) } : x)));
-      toast.error(error.message);
+      setReels((prev) => prev.map((x) => (x.id === r.id ? { ...x, like_count: x.like_count + (liked ? -1 : 1) } : x)));
+      const { error } = await persistLike(currentUser.id, r.id, !liked);
+      if (error) {
+        setLikedSet((p) => {
+          const n = new Set(p);
+          liked ? n.add(r.id) : n.delete(r.id);
+          return n;
+        });
+        setReels((prev) => prev.map((x) => (x.id === r.id ? { ...x, like_count: Math.max(0, x.like_count + (liked ? 1 : -1)) } : x)));
+        toast.error(error.message);
+      }
+    } finally {
+      likeActionsInProgress.current.delete(r.id);
     }
   };
 
@@ -217,39 +227,23 @@ const ReelsPage = () => {
     }
   };
 
-  const bumpCommentCount = (recipeId: string, delta: number, commentId?: string) => {
-    if (commentId) locallyHandledCommentIds.current.add(commentId);
-    setReels((prev) => prev.map((x) => (x.id === recipeId ? { ...x, comment_count: Math.max(0, x.comment_count + delta) } : x)));
-  };
-
   useEffect(() => {
     const channel = supabase
       .channel("reels-count-sync")
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "comments" }, (payload) => {
-        const recipeId = (payload.new as any)?.recipe_id;
-        const commentId = (payload.new as any)?.id;
-        if (commentId && locallyHandledCommentIds.current.delete(commentId)) return;
-        if (recipeId) bumpCommentCount(recipeId, 1);
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "recipes" }, (payload) => {
+        const counts = payload.new as RecipeActionCounts;
+        latestRecipeCounts.current.set(counts.id, counts);
+        setReels((prev) => {
+          const updated = replaceRecipeActionCounts(prev, counts);
+          setFeedCache("reels", updated);
+          return updated;
+        });
       })
-      .on("postgres_changes", { event: "DELETE", schema: "public", table: "comments" }, (payload) => {
-        const recipeId = (payload.old as any)?.recipe_id;
-        const commentId = (payload.old as any)?.id;
-        if (commentId && locallyHandledCommentIds.current.delete(commentId)) return;
-        if (recipeId) bumpCommentCount(recipeId, -1);
-      })
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "likes" }, (payload) => {
-        const recipeId = (payload.new as any)?.recipe_id;
-        if (recipeId) {
-          setReels((prev) => prev.map((x) => (x.id === recipeId ? { ...x, like_count: Math.max(0, x.like_count + 1) } : x)));
+      .subscribe((status, error) => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.error("Live recipe counts are unavailable:", error || status);
         }
-      })
-      .on("postgres_changes", { event: "DELETE", schema: "public", table: "likes" }, (payload) => {
-        const recipeId = (payload.old as any)?.recipe_id;
-        if (recipeId) {
-          setReels((prev) => prev.map((x) => (x.id === recipeId ? { ...x, like_count: Math.max(0, x.like_count - 1) } : x)));
-        }
-      })
-      .subscribe();
+      });
 
     return () => {
       supabase.removeChannel(channel);
@@ -395,7 +389,6 @@ const ReelsPage = () => {
       <CommentsSheet 
   recipeId={commentFor} 
   onClose={() => setCommentFor(null)} 
-  onCountChange={bumpCommentCount}
   bottomOffset={64}  // 16 = 4rem, nav is 16, so 64px
 />
       <ShareSheet recipe={shareFor ? { id: shareFor.id, title: shareFor.title } : null} onClose={() => setShareFor(null)} />
